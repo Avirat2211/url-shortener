@@ -27,6 +27,9 @@ func testPostgres(t *testing.T) (*Postgres, *sql.DB) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	// Bound the pool like the real server does; otherwise the concurrency test
+	// opens one connection per goroutine and exhausts max_connections.
+	db.SetMaxOpenConns(10)
 	if err := Migrate(db); err != nil {
 		t.Fatal(err)
 	}
