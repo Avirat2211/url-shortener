@@ -1,4 +1,6 @@
-/tmp
-/node_modules
-/.git
-/.env
+.git
+.env
+.env.*
+config.env
+**/*_test.go
+tmp/

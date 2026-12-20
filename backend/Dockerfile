@@ -1,22 +1,16 @@
-FROM golang:1.24 AS builder  
+FROM golang:1.24 AS builder
+WORKDIR /src
 
-WORKDIR /app
+# Dependencies first so this layer is cached until go.mod/go.sum change.
+COPY go.mod go.sum ./
+RUN go mod download
 
 COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server .
 
-RUN go mod tidy  
-
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o main .
-
-FROM alpine:latest  
-
-RUN apk --no-cache add ca-certificates
-
-WORKDIR /app
-
-COPY --from=builder /app/main .
-RUN chmod +x main  
-
+# Static binary on a minimal, non-root base image (includes CA certificates).
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder /out/server /server
 EXPOSE 9808
-
-CMD ["./main"]
+USER nonroot:nonroot
+ENTRYPOINT ["/server"]
