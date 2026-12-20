@@ -1,61 +1,143 @@
 package main
 
 import (
-	"fmt"
-	"log"
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
+	"github.com/Avirat2211/url-shortener/config"
 	"github.com/Avirat2211/url-shortener/handler"
+	"github.com/Avirat2211/url-shortener/shortener"
 	"github.com/Avirat2211/url-shortener/store"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/joho/godotenv"
 )
 
+const maxBodyBytes = 16 << 10
+
 func main() {
-	err := godotenv.Load()
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if err := run(log); err != nil {
+		log.Error("fatal", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run(log *slog.Logger) error {
+	// A .env file is optional; real deployments set the environment directly.
+	_ = godotenv.Load()
+	cfg, err := config.Load()
 	if err != nil {
-		log.Println("Warning: No .env file found, using default values")
+		return err
 	}
 
-	allowedOrigins := os.Getenv("ALLOWED_ORIGINS")
-	if allowedOrigins == "" {
-		allowedOrigins = "http://localhost:5173"
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	db, err := store.OpenPostgres(startCtx, cfg.Postgres)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if err := store.Migrate(db); err != nil {
+		return err
 	}
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "9808"
+	rdb := redis.NewClient(&redis.Options{
+		Addr:         cfg.Redis.Addr,
+		Password:     cfg.Redis.Password,
+		DB:           cfg.Redis.DB,
+		DialTimeout:  cfg.Redis.DialTimeout,
+		ReadTimeout:  cfg.Redis.IOTimeout,
+		WriteTimeout: cfg.Redis.IOTimeout,
+	})
+	defer rdb.Close()
+	// Redis is optional, so an unreachable cache is a warning, not a failure.
+	if err := rdb.Ping(startCtx).Err(); err != nil {
+		log.Warn("redis unreachable at startup; serving without cache until it recovers", "err", err)
 	}
 
-	r := gin.Default()
+	enc := shortener.NewEncoder(cfg.ShortCodeSecret)
+	st := store.NewCached(store.NewPostgres(db, enc), rdb, cfg.CacheTTL, cfg.NegativeCacheTTL, log)
+	h := handler.New(handler.Options{
+		Store:   st,
+		BaseURL: cfg.BaseURL,
+		Log:     log,
+		Ready:   map[string]handler.Check{"postgres": db.PingContext},
+		Info:    map[string]handler.Check{"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() }},
+	})
 
+	gin.SetMode(cfg.GinMode)
+	r := gin.New()
+	r.Use(gin.Recovery(), accessLog(log), limits(cfg.RequestTimeout))
 	r.Use(cors.New(cors.Config{
-		AllowOrigins:     []string{allowedOrigins},
-		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE"},
-		AllowHeaders:     []string{"Origin", "Content-Type"},
-		AllowCredentials: true,
+		AllowOrigins: cfg.AllowedOrigins,
+		AllowMethods: []string{"GET", "POST"},
+		AllowHeaders: []string{"Origin", "Content-Type"},
 	}))
+	h.Register(r)
 
-	r.GET("/", func(c *gin.Context) {
-		c.JSON(200, gin.H{
-			"message": "Hey Go URL Shortener !",
-		})
-	})
+	srv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("listening", "addr", srv.Addr, "base_url", cfg.BaseURL)
+		errCh <- srv.ListenAndServe()
+	}()
 
-	r.POST("/create-short-url", func(ctx *gin.Context) {
-		handler.CreateShortUrl(ctx)
-	})
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-ctx.Done():
+		log.Info("shutting down")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	r.GET("/:shortUrl", func(ctx *gin.Context) {
-		handler.HandleShortUrlRedirect(ctx)
-	})
+// limits caps request body size and bounds total time spent per request.
+func limits(timeout time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes)
+		ctx, cancel := context.WithTimeout(c.Request.Context(), timeout)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
+}
 
-	store.InitializeStore()
-	store.InitializeDb()
-
-	err = r.Run(":9808")
-	if err != nil {
-		panic(fmt.Sprintf("Failed to start the web server - Error: %v", err))
+func accessLog(log *slog.Logger) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+		status := c.Writer.Status()
+		level := slog.LevelDebug
+		if status >= 500 {
+			level = slog.LevelError
+		}
+		log.Log(c.Request.Context(), level, "request",
+			"method", c.Request.Method, "path", c.FullPath(), "status", status,
+			"duration_ms", time.Since(start).Milliseconds())
 	}
 }
