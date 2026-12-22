@@ -14,6 +14,7 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
 ### Frontend:
 - React
 - TypeScript
+- Tailwind CSS with shadcn/ui (Radix) components
 - Axios
 
 ## How it works
@@ -43,7 +44,7 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
    }
    ```
    `long_url` must be an absolute `http(s)` URL (max 2048 chars) not pointing at this service. Invalid input returns `400` with `{"error": "..."}`. A body over 16 KB returns `413`.
-   The same `(user_id, long_url)` always returns the same short URL. `user_id` is not authenticated yet; it is a placeholder until auth exists.
+   The same `(user_id, long_url)` always returns the same short URL. `user_id` is not authenticated yet; it is a placeholder until auth exists. The frontend sends a random ID it keeps in the browser's `localStorage`.
 
 2. Redirect
 
