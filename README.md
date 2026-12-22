@@ -4,6 +4,7 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
 ## Features
 - Shorten long URLs quickly
 - Redirect short URLs to their original destinations
+- Optional accounts: links made while signed in can be listed and deleted
 - Frontend built using React and TypeScript
 
 ## Tech Stack
@@ -22,6 +23,9 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
 - **Postgres is the source of truth.** A unique index on `(user_id, sha256(long_url))` dedups per user; concurrent identical requests resolve to one row via `INSERT … ON CONFLICT`.
 - **Redis is an optional read-through cache.** Writes go to Postgres first, then the cache. Concurrent misses on the same code share one DB query (singleflight), unknown codes are cached briefly as "not found", and if Redis is down requests fall back to Postgres.
 - **Redirects use 302**, not 301, so browsers don't cache them permanently. That keeps future analytics, expiry and edits possible.
+- **Deleting a link stops it straight away.** The cache entry is replaced with a short-lived "not found" marker, so a lookup already in progress can't bring the link back. If Redis is unreachable at that moment, an old cache entry can keep redirecting for up to `CACHE_TTL`. Codes are never reused.
+- **Accounts** use argon2id password hashes and random session tokens in an `HttpOnly`, `SameSite=Lax` cookie. Only a hash of the token is stored, in Postgres, so signing out ends the session at once.
+- **Rate limits** are kept in memory per process: per account when signed in, otherwise per IP address (per /64 for IPv6).
 - Schema changes are versioned migrations in `backend/migrations/`, applied automatically on startup.
 
 ## API Endpoints
@@ -44,7 +48,9 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
    }
    ```
    `long_url` must be an absolute `http(s)` URL (max 2048 chars) not pointing at this service. Invalid input returns `400` with `{"error": "..."}`. A body over 16 KB returns `413`.
-   The same `(user_id, long_url)` always returns the same short URL. `user_id` is not authenticated yet; it is a placeholder until auth exists. The frontend sends a random ID it keeps in the browser's `localStorage`.
+   When signed in, the link belongs to the account and `user_id` is ignored. When signed out, `user_id` is required: it is an unverified ID the client picks (the frontend keeps a random one in `localStorage`), and those links can't be listed, deleted or claimed later. The same owner and `long_url` always return the same short URL.
+
+   Over the rate limit it returns `429` with a `Retry-After` header. With an expired session it returns `401` and clears the cookie.
 
 2. Redirect
 
@@ -54,6 +60,22 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
 
     GET `/healthz` → `200` while the process is up.
     GET `/readyz` → `200` when Postgres is reachable, otherwise `503`. Redis is reported as `degraded` but doesn't fail readiness.
+
+4. Accounts
+
+   | Endpoint | Body | Response |
+   | --- | --- | --- |
+   | `POST /api/signup` | `{"email", "password"}` | `201`, signs in. `409` if the email is taken |
+   | `POST /api/login` | `{"email", "password"}` | `200`, signs in. `401` if either is wrong |
+   | `POST /api/logout` | | `204` |
+   | `GET /api/me` | | `200` with `{"user": {"email"}}`, or `{"user": null}` |
+
+   Passwords are 8 to 128 characters. Emails aren't verified and there is no password reset yet.
+
+5. My links (needs a session, otherwise `401`)
+
+   GET `/api/links?before=<cursor>` → 50 links, newest first: `{"links": [{"code", "short_url", "long_url", "created_at"}], "next": "<cursor>" | null}`
+   DELETE `/api/links/:code` → `204`, or `404` if it isn't one of yours.
 
 ## Setup Instructions
 0. Clone the repository
@@ -81,6 +103,8 @@ A URL shortener built with Go (Gin Framework), Redis and PostgreSQL for the back
    ```bash
    docker-compose down
    ```
+   In production, serve the frontend and backend over HTTPS on the same site (for example `example.com` and `api.example.com`), or browsers won't send the session cookie. Behind a reverse proxy, also set `TRUSTED_PROXIES`.
+
    Postgres (`5433`) and Redis (`6380`) are published on `127.0.0.1` only, for local debugging.
 
 ### Tests
@@ -92,6 +116,7 @@ TEST_POSTGRES_DSN='postgres://USER:PASS@localhost:5433/DB?sslmode=disable' go te
 ```
 
 ### Load tests ([k6](https://k6.io))
+Set `RATE_LIMIT_CREATE=0` in `backend/.env` and restart the backend first, or most requests get `429`.
 ```bash
 k6 run -e BASE_URL=http://localhost:9808 loadtest/create.js     # new URL each request
 k6 run -e BASE_URL=http://localhost:9808 loadtest/redirect.js   # resolves a pool of codes

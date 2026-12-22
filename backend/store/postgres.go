@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/Avirat2211/url-shortener/config"
 	"github.com/Avirat2211/url-shortener/migrations"
@@ -62,15 +63,39 @@ func NewPostgres(db *sql.DB, enc *shortener.Encoder) *Postgres {
 	return &Postgres{db: db, enc: enc}
 }
 
-func (p *Postgres) Create(ctx context.Context, userID, longURL string) (string, error) {
+// Accounts and anonymous clients are deduplicated by different unique indexes,
+// so each needs its own pair of statements.
+const (
+	findByAccount = `SELECT short_code FROM urls WHERE account_id = $1 AND long_url_hash = $2`
+	findByAnonID  = `SELECT short_code FROM urls WHERE user_id = $1 AND long_url_hash = $2`
+
+	// If a concurrent request inserted the same (owner, URL) after our lookup,
+	// ON CONFLICT returns that row's code instead. The no-op update is what
+	// makes RETURNING yield the existing row.
+	insertByAccount = `
+		INSERT INTO urls (id, short_code, long_url, long_url_hash, account_id)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (account_id, long_url_hash) WHERE account_id IS NOT NULL
+		DO UPDATE SET account_id = EXCLUDED.account_id
+		RETURNING short_code`
+	insertByAnonID = `
+		INSERT INTO urls (id, short_code, long_url, long_url_hash, user_id)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (user_id, long_url_hash) DO UPDATE SET user_id = EXCLUDED.user_id
+		RETURNING short_code`
+)
+
+func (p *Postgres) Create(ctx context.Context, owner Owner, longURL string) (string, error) {
+	find, insert, ownerID := findByAnonID, insertByAnonID, any(owner.AnonID)
+	if owner.AccountID != 0 {
+		find, insert, ownerID = findByAccount, insertByAccount, owner.AccountID
+	}
 	hash := sha256.Sum256([]byte(longURL))
 
-	// Fast path: already shortened by this user. Avoids burning a sequence
+	// Fast path: already shortened by this owner. Avoids burning a sequence
 	// value on every repeat request.
 	var code string
-	err := p.db.QueryRowContext(ctx,
-		`SELECT short_code FROM urls WHERE user_id = $1 AND long_url_hash = $2`,
-		userID, hash[:]).Scan(&code)
+	err := p.db.QueryRowContext(ctx, find, ownerID, hash[:]).Scan(&code)
 	if err == nil {
 		return code, nil
 	}
@@ -86,17 +111,7 @@ func (p *Postgres) Create(ctx context.Context, userID, longURL string) (string, 
 	if err != nil {
 		return "", err
 	}
-
-	// If a concurrent request inserted the same (user, URL) between our
-	// lookup and here, ON CONFLICT returns that row's code instead. The no-op
-	// update is what makes RETURNING yield the existing row.
-	err = p.db.QueryRowContext(ctx, `
-		INSERT INTO urls (id, short_code, long_url, long_url_hash, user_id)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (user_id, long_url_hash) DO UPDATE SET user_id = EXCLUDED.user_id
-		RETURNING short_code`,
-		id, code, longURL, hash[:], userID).Scan(&code)
-	if err != nil {
+	if err := p.db.QueryRowContext(ctx, insert, id, code, longURL, hash[:], ownerID).Scan(&code); err != nil {
 		return "", fmt.Errorf("insert url: %w", err)
 	}
 	return code, nil
@@ -115,4 +130,53 @@ func (p *Postgres) Resolve(ctx context.Context, code string) (string, error) {
 		return "", fmt.Errorf("resolve: %w", err)
 	}
 	return longURL, nil
+}
+
+func (p *Postgres) List(ctx context.Context, accountID int64, before string, limit int) ([]Link, error) {
+	// The cursor is decoded rather than looked up, so paging still works after
+	// the link it names has been deleted.
+	beforeID := int64(math.MaxInt64)
+	if before != "" {
+		id, err := p.enc.Decode(before)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBadCursor, err)
+		}
+		beforeID = int64(id)
+	}
+	rows, err := p.db.QueryContext(ctx, `
+		SELECT short_code, long_url, created_at FROM urls
+		WHERE account_id = $1 AND id < $2
+		ORDER BY id DESC LIMIT $3`, accountID, beforeID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list urls: %w", err)
+	}
+	defer rows.Close()
+	var links []Link
+	for rows.Next() {
+		var l Link
+		if err := rows.Scan(&l.Code, &l.LongURL, &l.CreatedAt); err != nil {
+			return nil, fmt.Errorf("list urls: %w", err)
+		}
+		links = append(links, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list urls: %w", err)
+	}
+	return links, nil
+}
+
+func (p *Postgres) Delete(ctx context.Context, accountID int64, code string) error {
+	res, err := p.db.ExecContext(ctx,
+		`DELETE FROM urls WHERE short_code = $1 AND account_id = $2`, code, accountID)
+	if err != nil {
+		return fmt.Errorf("delete url: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete url: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

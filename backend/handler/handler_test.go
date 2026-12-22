@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,9 +20,33 @@ type fakeStore struct {
 	urls       map[string]string
 	createErr  error
 	resolveErr error
+	lastOwner  store.Owner
+	links      map[int64][]store.Link // newest first
 }
 
-func (f *fakeStore) Create(_ context.Context, userID, longURL string) (string, error) {
+func (f *fakeStore) List(_ context.Context, accountID int64, before string, limit int) ([]store.Link, error) {
+	links := f.links[accountID]
+	if before != "" {
+		i := slices.IndexFunc(links, func(l store.Link) bool { return l.Code == before })
+		if i < 0 {
+			return nil, store.ErrBadCursor
+		}
+		links = links[i+1:]
+	}
+	return links[:min(limit, len(links))], nil
+}
+
+func (f *fakeStore) Delete(_ context.Context, accountID int64, code string) error {
+	n := len(f.links[accountID])
+	f.links[accountID] = slices.DeleteFunc(f.links[accountID], func(l store.Link) bool { return l.Code == code })
+	if len(f.links[accountID]) == n {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (f *fakeStore) Create(_ context.Context, owner store.Owner, longURL string) (string, error) {
+	f.lastOwner = owner
 	if f.createErr != nil {
 		return "", f.createErr
 	}
@@ -42,10 +67,11 @@ func (f *fakeStore) Resolve(_ context.Context, code string) (string, error) {
 func newRouter(fs *fakeStore, ready error) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	h := New(Options{
-		Store:   fs,
-		BaseURL: "https://sho.rt/",
-		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Ready:   map[string]Check{"postgres": func(context.Context) error { return ready }},
+		Store:    fs,
+		Accounts: newFakeAccounts(),
+		BaseURL:  "https://sho.rt/",
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ready:    map[string]Check{"postgres": func(context.Context) error { return ready }},
 	})
 	r := gin.New()
 	h.Register(r)

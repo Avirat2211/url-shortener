@@ -41,12 +41,12 @@ func TestPostgresCreateResolve(t *testing.T) {
 	ctx := context.Background()
 	url := fmt.Sprintf("https://example.com/it/%d", time.Now().UnixNano())
 
-	a1, err := p.Create(ctx, "alice", url)
+	a1, err := p.Create(ctx, Owner{AnonID: "alice"}, url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a2, _ := p.Create(ctx, "alice", url)
-	b, _ := p.Create(ctx, "bob", url)
+	a2, _ := p.Create(ctx, Owner{AnonID: "alice"}, url)
+	b, _ := p.Create(ctx, Owner{AnonID: "bob"}, url)
 	if a1 != a2 {
 		t.Errorf("same user+url gave %q then %q", a1, a2)
 	}
@@ -71,7 +71,7 @@ func TestPostgresConcurrentCreateIsDeduplicated(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			c, err := p.Create(context.Background(), "racer", url)
+			c, err := p.Create(context.Background(), Owner{AnonID: "racer"}, url)
 			if err != nil {
 				t.Error(err)
 			}

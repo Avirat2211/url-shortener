@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -67,22 +68,33 @@ func run(log *slog.Logger) error {
 	}
 
 	enc := shortener.NewEncoder(cfg.ShortCodeSecret)
-	st := store.NewCached(store.NewPostgres(db, enc), rdb, cfg.CacheTTL, cfg.NegativeCacheTTL, log)
+	pg := store.NewPostgres(db, enc)
+	st := store.NewCached(pg, rdb, cfg.CacheTTL, cfg.NegativeCacheTTL, log)
 	h := handler.New(handler.Options{
-		Store:   st,
-		BaseURL: cfg.BaseURL,
-		Log:     log,
-		Ready:   map[string]handler.Check{"postgres": db.PingContext},
-		Info:    map[string]handler.Check{"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() }},
+		Store:           st,
+		Accounts:        pg,
+		BaseURL:         cfg.BaseURL,
+		Log:             log,
+		SessionTTL:      cfg.SessionTTL,
+		AuthRateLimit:   cfg.AuthRateLimit,
+		CreateRateLimit: cfg.CreateRateLimit,
+		Ready:           map[string]handler.Check{"postgres": db.PingContext},
+		Info:            map[string]handler.Check{"redis": func(ctx context.Context) error { return rdb.Ping(ctx).Err() }},
 	})
 
 	gin.SetMode(cfg.GinMode)
 	r := gin.New()
+	// Gin trusts X-Forwarded-For from anyone by default, which would let clients
+	// pick their own address and dodge the rate limits.
+	if err := r.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		return fmt.Errorf("TRUSTED_PROXIES: %w", err)
+	}
 	r.Use(gin.Recovery(), accessLog(log), limits(cfg.RequestTimeout))
 	r.Use(cors.New(cors.Config{
-		AllowOrigins: cfg.AllowedOrigins,
-		AllowMethods: []string{"GET", "POST"},
-		AllowHeaders: []string{"Origin", "Content-Type"},
+		AllowOrigins:     cfg.AllowedOrigins,
+		AllowMethods:     []string{"GET", "POST", "DELETE"},
+		AllowHeaders:     []string{"Origin", "Content-Type"},
+		AllowCredentials: true, // the session cookie
 	}))
 	h.Register(r)
 

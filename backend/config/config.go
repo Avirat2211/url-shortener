@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,13 @@ type Config struct {
 	AllowedOrigins []string
 	GinMode        string
 	RequestTimeout time.Duration
+	// TrustedProxies are the addresses or CIDRs whose X-Forwarded-For is
+	// believed. Empty means clients connect directly.
+	TrustedProxies []string
+
+	SessionTTL time.Duration
+	// Requests per minute per client; 0 disables the limit.
+	AuthRateLimit, CreateRateLimit int
 
 	Postgres Postgres
 	Redis    Redis
@@ -72,6 +80,7 @@ func Load() (*Config, error) {
 		BaseURL:        strings.TrimRight(get("BASE_URL", "http://localhost:"+port), "/"),
 		AllowedOrigins: splitList(get("ALLOWED_ORIGINS", "http://localhost:5173")),
 		GinMode:        get("GIN_MODE", "release"),
+		TrustedProxies: splitList(get("TRUSTED_PROXIES", "")),
 		Postgres: Postgres{
 			Host:     req("POSTGRES_HOST"),
 			Port:     get("POSTGRES_PORT", "5432"),
@@ -105,11 +114,20 @@ func Load() (*Config, error) {
 	parseDur(&c.Redis.DialTimeout, "REDIS_DIAL_TIMEOUT", 500*time.Millisecond)
 	parseDur(&c.Redis.IOTimeout, "REDIS_IO_TIMEOUT", 300*time.Millisecond)
 	parseDur(&c.RequestTimeout, "REQUEST_TIMEOUT", 3*time.Second)
+	parseDur(&c.SessionTTL, "SESSION_TTL", 30*24*time.Hour)
+	parse(&c.AuthRateLimit, "RATE_LIMIT_AUTH", 10)
+	parse(&c.CreateRateLimit, "RATE_LIMIT_CREATE", 30)
 	parseDur(&c.CacheTTL, "CACHE_TTL", 6*time.Hour)
 	parseDur(&c.NegativeCacheTTL, "NEGATIVE_CACHE_TTL", time.Minute)
 
 	if u, perr := url.Parse(c.BaseURL); perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		errs = append(errs, fmt.Errorf("BASE_URL must be an absolute http(s) URL, got %q", c.BaseURL))
+	}
+	if slices.Contains(c.AllowedOrigins, "*") {
+		errs = append(errs, errors.New(`ALLOWED_ORIGINS must list exact origins: browsers refuse "*" for requests with cookies`))
+	}
+	if c.SessionTTL < time.Minute {
+		errs = append(errs, errors.New("SESSION_TTL must be at least 1m"))
 	}
 	if len(c.ShortCodeSecret) > 0 && len(c.ShortCodeSecret) < 16 {
 		errs = append(errs, errors.New("SHORTCODE_SECRET must be at least 16 characters"))
