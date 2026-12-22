@@ -1,4 +1,5 @@
 import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import { ShortLink } from "@/components/short-link";
 import { pairCharacters } from "@/lib/collapse";
 
 // More characters than this never fit on the line, so they aren't animated.
@@ -45,15 +46,7 @@ export function CollapsingUrl({ longUrl, shortUrl }: Props) {
     <div className="@container">
       <div className="font-mono leading-normal" style={style}>
         {done ? (
-          <a
-            href={shortUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="break-all underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-offset-4"
-          >
-            {shortUrl.slice(0, codeStart)}
-            <span className="text-primary">{shortUrl.slice(codeStart)}</span>
-          </a>
+          <ShortLink url={shortUrl} />
         ) : (
           <div aria-hidden className="flex overflow-hidden whitespace-pre">
             {cells.map((cell, i) => (

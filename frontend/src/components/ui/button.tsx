@@ -12,10 +12,15 @@ const buttonVariants = cva(
           "bg-primary text-primary-foreground hover:not-disabled:bg-[color-mix(in_oklch,var(--primary),var(--foreground)_14%)]",
         secondary:
           "bg-secondary text-secondary-foreground hover:not-disabled:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_8%)]",
+        ghost: "hover:not-disabled:bg-secondary",
+        destructive:
+          "bg-destructive text-background hover:not-disabled:bg-[color-mix(in_oklch,var(--destructive),var(--foreground)_14%)]",
       },
       size: {
         default: "h-11 px-4 text-sm",
+        sm: "h-9 px-3 text-sm",
         lg: "h-14 px-6 text-base",
+        icon: "size-10",
       },
     },
     defaultVariants: {
